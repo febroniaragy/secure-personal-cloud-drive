@@ -1,5 +1,3 @@
-# Secure Personal Cloud Drive
-
 A serverless personal file-storage service on AWS. Users sign up, upload and download
 files, share them through links that expire, and read an activity log of everything that
 happened to their account. Each user has a private space with a storage quota, and every
@@ -9,8 +7,12 @@ uploaded file is scanned before it can be downloaded.
 **Region:** eu-north-1 (Stockholm)
 **Stack name:** `secure-personal-cloud-drive`
 
-## Architecture
+## Architecture Diagram
 
+<img width="1935" height="1290" alt="architecture" src="https://github.com/user-attachments/assets/31dfabd8-accb-4654-8dc0-e7502c525a73" />
+
+
+## Service Model
 The application runs on six AWS services:
 
 | Layer | Service | Role |
