@@ -1,0 +1,389 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Secure personal cloud drive (Cognito, S3, API Gateway, Lambda, DynamoDB) - serverless, pay-per-use
+Parameters:
+  QuotaMB:
+    Type: Number
+    Default: 50
+    Description: Per-user storage quota in MB
+  AlertEmail:
+    Type: String
+    Description: Email address that receives CloudWatch alarm notifications
+Resources:
+  DriveBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: ScanPermission
+    Properties:
+      BucketName: !Sub secure-drive-${AWS::AccountId}-${AWS::Region}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      VersioningConfiguration: {Status: Enabled}
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [GET, POST, PUT]
+            AllowedOrigins: ['*']
+            AllowedHeaders: ['*']
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: 's3:ObjectCreated:*'
+            Function: !GetAtt ScanFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - {Name: prefix, Value: users/}
+  ScanPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ScanFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:aws:s3:::secure-drive-${AWS::AccountId}-${AWS::Region}
+  DriveTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: secure-drive-meta
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: drive-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:PutObjectTagging]
+                Resource: !Sub arn:aws:s3:::secure-drive-${AWS::AccountId}-${AWS::Region}/users/*
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query]
+                Resource: !GetAtt DriveTable.Arn
+  PreSignUpFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: secure-drive-presignup
+      Runtime: python3.12
+      Handler: index.h
+      Role: !GetAtt LambdaRole.Arn
+      Code:
+        ZipFile: |
+          def h(e,_):
+              e['response']['autoConfirmUser']=True
+              e['response']['autoVerifyEmail']=True
+              return e
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: secure-drive-api
+      Runtime: python3.12
+      Handler: index.h
+      Timeout: 10
+      Role: !GetAtt LambdaRole.Arn
+      Environment:
+        Variables:
+          BUCKET: !Sub secure-drive-${AWS::AccountId}-${AWS::Region}
+          TABLE: !Ref DriveTable
+          QUOTA_MB: !Ref QuotaMB
+      Code:
+        ZipFile: |
+          import os,json,time,uuid,boto3
+          from urllib.parse import unquote
+          from boto3.dynamodb.conditions import Key
+          from botocore.config import Config
+          R=os.environ['AWS_REGION'];B=os.environ['BUCKET'];Q=int(os.environ['QUOTA_MB'])*1048576
+          s3=boto3.client('s3',region_name=R,config=Config(signature_version='s3v4',s3={'addressing_style':'virtual'}))
+          T=boto3.resource('dynamodb').Table(os.environ['TABLE'])
+          def log(u,a,d=''):
+              t=time.time()
+              T.put_item(Item={'pk':'U#'+u,'sk':'L#%013d#%s'%(t*1000,uuid.uuid4().hex[:4]),'action':a,'detail':d,'ts':int(t),'ttl':int(t)+2592000})
+          def out(c,b):
+              return {'statusCode':c,'headers':{'content-type':'application/json'},'body':json.dumps(b,default=str)}
+          def used(u):
+              i=T.get_item(Key={'pk':'U#'+u,'sk':'QUOTA'}).get('Item')
+              return int(i['used']) if i else 0
+          HOME='<!doctype html><html><head><title>Secure Personal Cloud Drive</title></head><body style="font-family:sans-serif;max-width:640px;margin:40px auto;line-height:1.7"><h1>Secure Personal Cloud Drive</h1><p>Serverless file storage on AWS: Cognito, S3, API Gateway, Lambda and DynamoDB.</p><p>Routes: POST /upload, GET /files, GET /download/{name}, POST /share, GET /s/{token}, DELETE /files/{name}, GET /activity. Private routes need a Cognito JWT in the Authorization header.</p></body></html>'
+          def h(e,_):
+              rk=e['routeKey'];p=e.get('pathParameters') or {}
+              if rk=='GET /':
+                  return {'statusCode':200,'headers':{'content-type':'text/html'},'body':HOME}
+              if rk=='GET /s/{token}':
+                  i=T.get_item(Key={'pk':'S#'+p['token'],'sk':'S'}).get('Item')
+                  if not i or int(i['exp'])<time.time():
+                      return out(410,{'error':'share link expired or invalid'})
+                  log(i['uid'],'share_download',i['name'])
+                  url=s3.generate_presigned_url('get_object',Params={'Bucket':B,'Key':'users/%s/%s'%(i['uid'],i['name'])},ExpiresIn=60)
+                  return {'statusCode':302,'headers':{'location':url}}
+              u=e['requestContext']['authorizer']['jwt']['claims']['sub']
+              b=json.loads(e.get('body') or '{}');k='users/%s/'%u
+              n=unquote(p.get('name') or b.get('name') or '')
+              if '/' in n or (rk!='GET /files' and rk!='GET /activity' and not n):
+                  return out(400,{'error':'bad file name'})
+              if rk=='POST /upload':
+                  z=int(b.get('size',0))
+                  if z<1 or used(u)+z>Q:
+                      log(u,'quota_exceeded',n);return out(413,{'error':'quota exceeded','quota':Q,'used':used(u)})
+                  T.put_item(Item={'pk':'U#'+u,'sk':'F#'+n,'status':'pending','size':z})
+                  log(u,'upload_started',n)
+                  return out(200,s3.generate_presigned_post(B,k+n,Conditions=[['content-length-range',1,z]],ExpiresIn=300))
+              if rk=='GET /files':
+                  r=T.query(KeyConditionExpression=Key('pk').eq('U#'+u)&Key('sk').begins_with('F#'))['Items']
+                  return out(200,{'files':[{'name':i['sk'][2:],'size':i['size'],'status':i['status']} for i in r],'used':used(u),'quota':Q})
+              if rk=='GET /activity':
+                  r=T.query(KeyConditionExpression=Key('pk').eq('U#'+u)&Key('sk').begins_with('L#'),ScanIndexForward=False,Limit=50)['Items']
+                  return out(200,{'activity':[{'time':i['ts'],'action':i['action'],'detail':i['detail']} for i in r]})
+              f=T.get_item(Key={'pk':'U#'+u,'sk':'F#'+n}).get('Item')
+              if not f:
+                  return out(404,{'error':'not found'})
+              if rk=='DELETE /files/{name}':
+                  s3.delete_object(Bucket=B,Key=k+n);T.delete_item(Key={'pk':'U#'+u,'sk':'F#'+n})
+                  if f['status']=='clean':
+                      T.update_item(Key={'pk':'U#'+u,'sk':'QUOTA'},UpdateExpression='ADD used :d',ExpressionAttributeValues={':d':-int(f['size'])})
+                  log(u,'delete',n);return out(200,{'deleted':n})
+              if f['status']!='clean':
+                  return out(409,{'error':'file not clean (status: %s)'%f['status']})
+              if rk=='GET /download/{name}':
+                  log(u,'download',n)
+                  return out(200,{'url':s3.generate_presigned_url('get_object',Params={'Bucket':B,'Key':k+n},ExpiresIn=60)})
+              if rk=='POST /share':
+                  m=min(max(int(b.get('minutes',60)),1),10080);t=uuid.uuid4().hex;x=int(time.time())+m*60
+                  T.put_item(Item={'pk':'S#'+t,'sk':'S','uid':u,'name':n,'exp':x,'ttl':x+3600})
+                  log(u,'share_created','%s (%d min)'%(n,m))
+                  return out(200,{'url':'https://%s/s/%s'%(e['requestContext']['domainName'],t),'expires_in_minutes':m})
+              return out(404,{'error':'no route'})
+  ScanFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: secure-drive-virus-scan
+      Runtime: python3.12
+      Handler: index.h
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt LambdaRole.Arn
+      Environment:
+        Variables:
+          TABLE: !Ref DriveTable
+      Code:
+        ZipFile: |
+          import os,time,uuid,boto3
+          from urllib.parse import unquote_plus
+          s3=boto3.client('s3');T=boto3.resource('dynamodb').Table(os.environ['TABLE'])
+          E='X5O!P%@AP[4\\PZX54(P^)7CC)7}$'+'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
+          SIG=[E.encode(),b'<script>eval(unescape(',b'powershell -enc ']
+          BAD=('.exe','.bat','.scr','.vbs','.js','.jar')
+          def log(u,a,d):
+              t=time.time()
+              T.put_item(Item={'pk':'U#'+u,'sk':'L#%013d#%s'%(t*1000,uuid.uuid4().hex[:4]),'action':a,'detail':d,'ts':int(t),'ttl':int(t)+2592000})
+          def h(e,_):
+              for r in e['Records']:
+                  b=r['s3']['bucket']['name'];k=unquote_plus(r['s3']['object']['key'])
+                  _,u,n=k.split('/',2);sz=r['s3']['object']['size']
+                  d=s3.get_object(Bucket=b,Key=k,Range='bytes=0-10485759')['Body'].read()
+                  bad=n.lower().endswith(BAD) or any(s in d for s in SIG)
+                  old=T.get_item(Key={'pk':'U#'+u,'sk':'F#'+n}).get('Item') or {}
+                  if bad:
+                      s3.delete_object(Bucket=b,Key=k)
+                      T.put_item(Item={'pk':'U#'+u,'sk':'F#'+n,'status':'infected','size':0})
+                      log(u,'virus_detected_deleted',n)
+                  else:
+                      s3.put_object_tagging(Bucket=b,Key=k,Tagging={'TagSet':[{'Key':'scan','Value':'clean'}]})
+                      delta=sz-(int(old['size']) if old.get('status')=='clean' else 0)
+                      T.put_item(Item={'pk':'U#'+u,'sk':'F#'+n,'status':'clean','size':sz})
+                      T.update_item(Key={'pk':'U#'+u,'sk':'QUOTA'},UpdateExpression='ADD used :d',ExpressionAttributeValues={':d':delta})
+                      log(u,'scan_clean',n)
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: secure-drive-users
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Policies:
+        PasswordPolicy: {MinimumLength: 8, RequireLowercase: true, RequireUppercase: true, RequireNumbers: true, RequireSymbols: false}
+      LambdaConfig:
+        PreSignUp: !GetAtt PreSignUpFunction.Arn
+  PreSignUpPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref PreSignUpFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: secure-drive-app
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: secure-drive-api
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowMethods: [GET, POST, DELETE, OPTIONS]
+        AllowHeaders: [authorization, content-type]
+  Authorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref HttpApi
+      Name: cognito-jwt
+      AuthorizerType: JWT
+      IdentitySource: ['$request.header.Authorization']
+      JwtConfiguration:
+        Audience: [!Ref UserPoolClient]
+        Issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ApiFunction.Arn
+      PayloadFormatVersion: '2.0'
+  ApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ApiFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*
+  RouteUpload:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'POST /upload'
+      Target: !Sub integrations/${Integration}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Authorizer
+  RouteFiles:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /files'
+      Target: !Sub integrations/${Integration}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Authorizer
+  RouteActivity:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /activity'
+      Target: !Sub integrations/${Integration}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Authorizer
+  RouteDownload:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /download/{name}'
+      Target: !Sub integrations/${Integration}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Authorizer
+  RouteShare:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'POST /share'
+      Target: !Sub integrations/${Integration}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Authorizer
+  RouteDelete:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'DELETE /files/{name}'
+      Target: !Sub integrations/${Integration}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Authorizer
+  RoutePublicShare:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /s/{token}'
+      Target: !Sub integrations/${Integration}
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+  RouteHome:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'GET /'
+      Target: !Sub integrations/${Integration}
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: secure-drive-alerts
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: secure-drive-api-5xx
+      AlarmDescription: API Gateway 5XX errors in the last 5 minutes
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref HttpApi
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+  ApiErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: secure-drive-lambda-errors
+      AlarmDescription: Lambda errors in the last 5 minutes
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+  DriveDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: secure-drive
+      DashboardBody: !Sub |
+        {"widgets":[{"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"API requests and errors","region":"${AWS::Region}","view":"timeSeries","metrics":[["AWS/ApiGateway","Count","ApiId","${HttpApi}"],["AWS/ApiGateway","4xx","ApiId","${HttpApi}"],["AWS/ApiGateway","5xx","ApiId","${HttpApi}"]]}},{"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Lambda invocations, errors and duration","region":"${AWS::Region}","view":"timeSeries","metrics":[["AWS/Lambda","Invocations","FunctionName","${ApiFunction}"],["AWS/Lambda","Errors","FunctionName","${ApiFunction}"],["AWS/Lambda","Duration","FunctionName","${ApiFunction}"]]}},{"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"DynamoDB consumed capacity","region":"${AWS::Region}","view":"timeSeries","metrics":[["AWS/DynamoDB","ConsumedReadCapacityUnits","TableName","${DriveTable}"],["AWS/DynamoDB","ConsumedWriteCapacityUnits","TableName","${DriveTable}"]]}}]}
+Outputs:
+  ApiUrl:
+    Value: !GetAtt HttpApi.ApiEndpoint
+  UserPoolId:
+    Value: !Ref UserPool
+  ClientId:
+    Value: !Ref UserPoolClient
+  BucketName:
+    Value: !Sub secure-drive-${AWS::AccountId}-${AWS::Region}
