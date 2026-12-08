@@ -11,6 +11,8 @@ uploaded file is scanned before it can be downloaded.
 
 ## Architecture
 
+The application runs on six AWS services:
+
 | Layer | Service | Role |
 | --- | --- | --- |
 | Identity | Amazon Cognito user pool | Sign-up, sign-in, JWT tokens |
@@ -19,8 +21,13 @@ uploaded file is scanned before it can be downloaded.
 | File storage | Amazon S3 | Private, encrypted, versioned bucket |
 | Metadata | Amazon DynamoDB (on-demand) | File status, quota counter, share tokens, activity log |
 | Monitoring | Amazon CloudWatch + Amazon SNS | Dashboard, two alarms, email notification |
-| Access control | AWS IAM | One least-privilege role for the functions |
-| Deployment | AWS CloudFormation | The whole stack as one template |
+
+Two more services support them without being part of a request:
+
+| Service | Role |
+| --- | --- |
+| AWS IAM | One least-privilege role shared by the three functions: read and write only under `users/*` in the bucket, and item operations on the one table |
+| AWS CloudFormation | Declares and deploys the whole stack from one template |
 
 File bytes never pass through Lambda: the API returns a pre-signed S3 URL and the client
 uploads or downloads directly.
